@@ -70,7 +70,20 @@ jobs:
           chmod +x setup.sh run.sh build.sh env.sh 2>/dev/null || true
           grep -nE '^[[:space:]]*[A-Za-z0-9_|*-]+\)' setup.sh | head -n 60 || true
           sed -n '1,40p' setup.sh || true
-
+      - name: Install Wine tools (widl, wine)
+        run: |
+          sudo apt-get install -y --no-install-recommends wine wine64 wine64-tools
+          if ! command -v widl >/dev/null 2>&1; then
+            W="$(find /usr -type f -name 'widl*' -perm -u+x 2>/dev/null | head -n1)"
+            [ -n "$W" ] && sudo ln -sf "$W" /usr/local/bin/widl
+          fi
+          if ! command -v wine >/dev/null 2>&1; then
+            W="$(find /usr -type f -name 'wine64' -perm -u+x 2>/dev/null | head -n1)"
+            [ -n "$W" ] && sudo ln -sf "$W" /usr/local/bin/wine
+          fi
+          for t in widl wine; do
+            command -v "$t" || { echo "MISSING: $t"; exit 1; }
+          done
       - name: Build SDK
         run: ./setup.sh sdk
 
