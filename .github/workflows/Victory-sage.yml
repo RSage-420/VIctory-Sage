@@ -1,3 +1,4 @@
+
 name: Victory-sage
 
 on:
@@ -10,105 +11,362 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            clang-19 clang-tools-19 lld-19 llvm-19 llvm-19-tools \
-            ninja-build glslang-tools python3 python3-venv python3-pip python3-mako \
-            curl unzip tar xz-utils zstd git make flex bison pkg-config file \
-            mingw-w64 mingw-w64-tools \
-            gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64
-
-      - name: Configure LLVM 19
         shell: bash
         run: |
           set -euo pipefail
-          LLVM_BIN="/usr/lib/llvm-19/bin"
+
+          sudo apt-get update
+
+          sudo apt-get install -y \
+            build-essential \
+            clang-20 clang-tools-20 lld-20 llvm-20 llvm-20-tools \
+            ninja-build glslang-tools \
+            python3 python3-venv python3-pip python3-mako \
+            curl wget unzip tar xz-utils zstd git \
+            make flex bison pkg-config file \
+            mingw-w64 mingw-w64-tools \
+            gcc-mingw-w64-x86-64 \
+            g++-mingw-w64-x86-64 \
+            binutils-mingw-w64-x86-64 \
+            systemd dbus-user-session util-linux
+
+      - name: Configure LLVM 20
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          LLVM_BIN="/usr/lib/llvm-20/bin"
           SHIM="$HOME/llvm-shims"
+
           mkdir -p "$SHIM"
 
-          [ -x "$LLVM_BIN/clang" ] || { echo "ERROR: clang-19 is not installed"; exit 1; }
-          [ -x "$LLVM_BIN/clang-cl" ] || ln -sf "$LLVM_BIN/clang" "$SHIM/clang-cl"
-          [ -x "$LLVM_BIN/lld-link" ] || ln -sf "$LLVM_BIN/lld" "$SHIM/lld-link"
-          [ -x "$LLVM_BIN/llvm-lib" ] || ln -sf "$LLVM_BIN/llvm-ar" "$SHIM/llvm-lib"
+          if [ ! -x "$LLVM_BIN/clang" ]; then
+            echo "ERROR: clang-20 is missing."
+            ls -la "$LLVM_BIN" || true
+            exit 1
+          fi
+
+          ensure_alias() {
+            local name="$1"
+            local llvm_name="$2"
+            local versioned_name="$3"
+            local source=""
+
+            if [ -x "$LLVM_BIN/$name" ]; then
+              return 0
+            fi
+
+            if [ -x "$LLVM_BIN/$llvm_name" ]; then
+              source="$LLVM_BIN/$llvm_name"
+            elif command -v "$versioned_name" >/dev/null 2>&1; then
+              source="$(command -v "$versioned_name")"
+            else
+              echo "ERROR: Cannot find a valid source for $name"
+              exit 1
+            fi
+
+            echo "WARNING: $name is missing from $LLVM_BIN."
+            echo "WARNING: Using the LLVM equivalent: $source"
+
+            ln -sf "$source" "$SHIM/$name"
+          }
+
+          # These are legitimate LLVM driver aliases.
+          ensure_alias clang-cl clang clang-20
+          ensure_alias lld-link lld lld-20
+
+          # llvm-lib must remain the actual llvm-lib tool.
+          # Never substitute llvm-ar here.
+          ensure_alias llvm-lib llvm-lib llvm-lib-20
 
           echo "$SHIM" >> "$GITHUB_PATH"
           echo "$LLVM_BIN" >> "$GITHUB_PATH"
-          export PATH="$LLVM_BIN:$SHIM:$PATH"
+
+          export PATH="$SHIM:$LLVM_BIN:$PATH"
+
+          echo "=== LLVM package version ==="
+          dpkg-query -W -f='${Version}\n' clang-20
+          dpkg-query -W -f='${Version}\n' llvm-20
 
           echo "=== Compiler verification ==="
+
+          command -v clang
           command -v clang-cl
+
           clang-cl --version
-          VER="$(clang-cl --version | sed -n 's/.*clang version \([0-9][0-9]*\).*/\1/p' | head -n1)"
-          echo "clang-cl major version: $VER"
-          [ "${VER:-0}" -ge 19 ] || { echo "ERROR: clang-cl is older than 19"; exit 1; }
 
-          for t in clang clang-cl lld-link llvm-lib llvm-ar ninja python3 glslangValidator x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ x86_64-w64-mingw32-strip flex bison make; do
-            printf '%-30s' "$t"
-            command -v "$t" || echo "MISSING"
+          VER="$(
+            clang-cl --version 2>&1 |
+            sed -nE 's/.*clang version ([0-9]+).*/\1/p' |
+            head -n1
+          )"
+
+          echo "clang-cl major version: ${VER:-unknown}"
+
+          if [ "${VER:-0}" -lt 19 ]; then
+            echo "ERROR: Clang 19 or newer is required."
+            exit 1
+          fi
+
+          echo "=== Linker and librarian verification ==="
+
+          for t in lld-link llvm-lib llvm-ar; do
+            printf '%-20s' "$t"
+            command -v "$t"
           done
 
-      - name: Install Wine tools (widl, wine)
+      - name: Install Wine tools
+        shell: bash
         run: |
-          sudo apt-get install -y --no-install-recommends wine wine64 wine64-tools
-          for t in widl wine; do
-            command -v "$t" || { echo "MISSING: $t"; exit 1; }
-          done
+          set -euo pipefail
+
+          sudo apt-get install -y --no-install-recommends \
+            wine wine64 wine64-tools
+
+          WINE_SHIM="$HOME/wine-shims"
+          mkdir -p "$WINE_SHIM"
+
+          # Some Wine packages expose widl under a versioned name
+          # or in Wine's library directory.
+          if ! command -v widl >/dev/null 2>&1; then
+            for candidate in \
+              /usr/lib/wine/widl \
+              /usr/lib/x86_64-linux-gnu/wine/widl \
+              /usr/lib/x86_64-linux-gnu/wine/bin/widl \
+              /usr/bin/widl-stable
+            do
+              if [ -x "$candidate" ]; then
+                echo "Using WIDL from: $candidate"
+                ln -sf "$candidate" "$WINE_SHIM/widl"
+                break
+              fi
+            done
+          fi
+
+          echo "$WINE_SHIM" >> "$GITHUB_PATH"
+          export PATH="$WINE_SHIM:$PATH"
+
+          echo "=== Wine verification ==="
+
+          command -v wine
+          wine --version
+
+          command -v widl
 
       - name: Install Rust toolchain and Windows target
+        shell: bash
         run: |
-          CHANNEL=""
-          if [ -f rust-toolchain.toml ]; then
-            CHANNEL="$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)"
-          fi
-          CHANNEL="${CHANNEL:-stable}"
-          echo "Using Rust channel: $CHANNEL"
-          rustup toolchain install "$CHANNEL" --profile minimal --target x86_64-pc-windows-msvc
-          rustup show
+          set -euo pipefail
 
-      - name: Inspect setup.sh (debug)
+          # GitHub's Ubuntu runner normally has rustup already.
+          # Install it if it is unexpectedly absent.
+          if ! command -v rustup >/dev/null 2>&1; then
+            echo "rustup is missing; installing it."
+            curl --proto '=https' --tlsv1.2 -sSf \
+              https://sh.rustup.rs |
+              sh -s -- -y --profile minimal
+          fi
+
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+
+          CHANNEL=""
+
+          if [ -f rust-toolchain.toml ]; then
+            CHANNEL="$(
+              sed -nE \
+                's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' \
+                rust-toolchain.toml |
+              head -n1
+            )"
+          fi
+
+          CHANNEL="${CHANNEL:-stable}"
+
+          echo "Using Rust channel: $CHANNEL"
+
+          rustup toolchain install "$CHANNEL" \
+            --profile minimal \
+            --target x86_64-pc-windows-msvc \
+            --component rustfmt \
+            --component clippy
+
+          echo "=== Rust verification ==="
+
+          rustup show
+          rustc --version
+          cargo --version
+
+      - name: Verify all repository build requirements
+        shell: bash
         run: |
-          chmod +x setup.sh run.sh build.sh env.sh 2>/dev/null || true
-          echo "=== .cargo ==="
-          ls -la .cargo || true
-          cat .cargo/config.toml 2>/dev/null || true
-          for f in step_tools step_sdk step_victory; do
-            echo "=== $f ==="
-            sed -n "/^$f()/,/^}/p" setup.sh | head -n 120
+          set -euo pipefail
+
+          export PATH="$HOME/llvm-shims:$HOME/wine-shims:/usr/lib/llvm-20/bin:$HOME/.cargo/bin:$PATH"
+
+          REQUIRED_TOOLS=(
+            git
+            curl
+            unzip
+            tar
+            xz
+            python3
+            pkg-config
+            ninja
+            glslangValidator
+            clang
+            clang-cl
+            lld-link
+            llvm-lib
+            x86_64-w64-mingw32-gcc
+            x86_64-w64-mingw32-g++
+            x86_64-w64-mingw32-strip
+            widl
+            cargo
+            rustup
+            make
+            flex
+            bison
+            systemd-run
+            unshare
+            wine
+          )
+
+          echo "=== Required tool checks ==="
+
+          for t in "${REQUIRED_TOOLS[@]}"; do
+            printf '%-36s' "$t"
+
+            if ! path="$(command -v "$t")"; then
+              echo "MISSING"
+              echo "ERROR: Required tool $t was not found."
+              exit 1
+            fi
+
+            echo "$path"
           done
 
+          echo
+          echo "All required commands are available."
+
+      - name: Verify systemd user scope
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "=== User session ==="
+          whoami
+          id
+          echo "XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-unset}"
+          echo "DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unset}"
+
+          echo
+          echo "=== Testing the same systemd-run mode used by build.sh ==="
+
+          systemd-run --user --scope --collect -q -- /usr/bin/true
+
+          echo "systemd-run user scope works."
+
+      - name: Inspect repository build configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          chmod +x setup.sh run.sh build.sh env.sh 2>/dev/null || true
+
+          echo "=== Rust toolchain ==="
+          cat rust-toolchain.toml
+
+          echo
+          echo "=== Cargo configuration ==="
+          ls -la .cargo || true
+          cat .cargo/config.toml 2>/dev/null || true
+
+          echo
+          echo "=== setup.sh tool requirements ==="
+          sed -n '74,118p' setup.sh
+
+          echo
+          echo "=== SDK build helper ==="
+          sed -n '1,45p' tools/sdk.sh
+
+          echo
+          echo "=== Victory build step ==="
+          sed -n '/^step_victory()/,/^}/p' setup.sh
+
+          echo
+          echo "=== build.sh ==="
+          sed -n '1,55p' build.sh
+
       - name: Build Windows SDK
-        run: ./setup.sh sdk
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./setup.sh sdk
 
       - name: Fetch DLLs (non-fatal)
-        run: ./setup.sh dlls || echo "dlls step failed, continuing"
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if ./setup.sh dlls; then
+            echo "DLL downloads completed."
+          else
+            echo "WARNING: DLL download step failed."
+            echo "Continuing with the Victory executable build."
+          fi
 
       - name: Build Victory
-        run: ./setup.sh victory
+        shell: bash
+        env:
+          JOBS: 2
+          BUILD_TIMEOUT: 3600
+        run: |
+          set -euo pipefail
+
+          ./setup.sh victory
 
       - name: Verify executable
+        shell: bash
         run: |
-          F=target/x86_64-pc-windows-msvc/release/victory.exe
-          ls -l "$F"
+          set -euo pipefail
+
+          F="target/x86_64-pc-windows-msvc/release/victory.exe"
+
+          if [ ! -s "$F" ]; then
+            echo "ERROR: victory.exe was not produced."
+            exit 1
+          fi
+
+          echo "=== Executable information ==="
+          ls -lh "$F"
           file "$F"
+
+          echo
+          echo "=== SHA256 ==="
           sha256sum "$F"
 
       - name: List outputs
         if: always()
+        shell: bash
         run: |
-          find target -maxdepth 4 -type f \( -name 'victory.exe' -o -name 'victory' \) -exec ls -l {} \; || true
+          find target -maxdepth 5 -type f \
+            \( -name 'victory.exe' -o -name 'victory' \) \
+            -exec ls -lh {} \; || true
 
       - name: Upload build logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: setup-logs
-          path: deps/*.log
+          name: victory-build-logs
+          path: |
+            deps/*.log
           if-no-files-found: ignore
           retention-days: 7
 
