@@ -3,23 +3,73 @@ name: Victory-sage
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-     
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld llvm glslang-tools ninja-build python3 curl unzip xz-utils git make flex bison pkg-config mingw-w64 wine wine64-tools
+          sudo apt-get install -y \
+            clang-18 lld-18 llvm-18 \
+            ninja-build glslang-tools python3 python3-mako \
+            curl unzip tar xz-utils git make flex bison pkg-config \
+            mingw-w64 mingw-w64-tools
 
-
-      - name: Install Rust target
+      - name: Put LLVM tools on PATH
         run: |
+          LLVM_BIN="$(ls -d /usr/lib/llvm-*/bin | sort -V | tail -n1)"
+          SHIM="$HOME/llvm-shims"
+          mkdir -p "$SHIM"
+          export PATH="$LLVM_BIN:$PATH"
+
+          # Ubuntu ships these tools versioned or under /usr/lib/llvm-N/bin.
+          # Create the unversioned names setup.sh expects if they are missing.
+          # clang-cl, lld-link and llvm-lib pick their mode from their own name.
+          shim() {
+            local name="$1" src="$2" target
+            command -v "$name" >/dev/null 2>&1 && return 0
+            target="$(command -v "$src" 2>/dev/null || true)"
+            [ -n "$target" ] && ln -sf "$target" "$SHIM/$name"
+            return 0
+          }
+          shim clang-cl clang
+          shim lld-link lld
+          shim llvm-lib llvm-ar
+
+          echo "$LLVM_BIN" >> "$GITHUB_PATH"
+          echo "$SHIM" >> "$GITHUB_PATH"
+          export PATH="$SHIM:$PATH"
+
+          for t in clang clang-cl lld-link llvm-lib llvm-ar ninja python3 glslang glslangValidator x86_64-w64-mingw32-gcc; do
+            printf '%-26s' "$t"
+            command -v "$t" || echo "MISSING"
+          done
+          clang-cl --version || true
+
+      - name: Install Rust toolchain and Windows target
+        run: |
+          CHANNEL=""
+          if [ -f rust-toolchain.toml ]; then
+            CHANNEL="$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml | head -n1)"
+          fi
+          CHANNEL="${CHANNEL:-stable}"
+          echo "Using Rust channel: $CHANNEL"
+          rustup toolchain install "$CHANNEL" --profile minimal --target x86_64-pc-windows-msvc
           rustup show
-          rustup target add x86_64-pc-windows-msvc
+
+      - name: Show setup.sh stages (debug)
+        run: |
+          chmod +x setup.sh run.sh build.sh env.sh 2>/dev/null || true
+          grep -nE '^[[:space:]]*[A-Za-z0-9_|*-]+\)' setup.sh | head -n 60 || true
+          sed -n '1,40p' setup.sh || true
 
       - name: Build SDK
         run: ./setup.sh sdk
@@ -27,8 +77,15 @@ jobs:
       - name: Build Victory
         run: ./setup.sh victory
 
+      - name: List outputs
+        if: always()
+        run: |
+          find target -maxdepth 4 -type f \( -name 'victory.exe' -o -name 'victory' \) -exec ls -l {} \; || true
+
       - name: Upload executable
         uses: actions/upload-artifact@v4
         with:
           name: victory-exe
           path: target/x86_64-pc-windows-msvc/release/victory.exe
+          if-no-files-found: error
+          retention-days: 14
