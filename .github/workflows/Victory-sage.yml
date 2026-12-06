@@ -1,0 +1,32 @@
+name: Victory-sage
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm ninja-build python3 curl unzip xz-utils git make flex bison pkg-config mingw-w64
+
+      - name: Install Rust target
+        run: |
+          rustup show
+          rustup target add x86_64-pc-windows-msvc
+
+      - name: Build SDK
+        run: ./setup.sh sdk
+
+      - name: Build Victory
+        run: ./setup.sh victory
+
+      - name: Upload executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: victory-exe
+          path: target/x86_64-pc-windows-msvc/release/victory.exe
