@@ -9,10 +9,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+     
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang lld llvm ninja-build python3 curl unzip xz-utils git make flex bison pkg-config mingw-w64
+          sudo apt-get install -y clang lld llvm glslang-tools ninja-build python3 curl unzip xz-utils git make flex bison pkg-config mingw-w64 wine wine64-tools
+
 
       - name: Install Rust target
         run: |
